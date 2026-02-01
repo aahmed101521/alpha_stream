@@ -1,0 +1,108 @@
+version: '3.7'
+
+services:
+  # --- 1. BROKER (Redpanda) ---
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:latest
+    container_name: redpanda
+    command:
+      - redpanda
+      - start
+      - --smp 1
+      - --overprovisioned
+      - --memory 1G
+      - --reserve-memory 0M
+      - --node-id 0
+      - --check=false
+      # LISTENER 1: Internal (Docker-to-Docker) on port 29092
+      # LISTENER 2: External (Windows-to-Docker) on port 9092
+      - --kafka-addr PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092
+      - --advertise-kafka-addr PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092
+      - --pandaproxy-addr 0.0.0.0:8082
+      - --advertise-pandaproxy-addr redpanda:8082
+    ports:
+      - "9092:9092"
+      - "8081:8081"
+      - "8082:8082"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy|OK'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # --- 2. STORAGE (MinIO) ---
+  minio:
+    image: minio/minio
+    container_name: minio
+    command: server --console-address ":9001" /data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    volumes:
+      - ./minio_data:/data
+
+  # --- 3. SETUP (Bucket Creator) ---
+  createbuckets:
+    image: minio/mc
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set myminio http://minio:9000 admin password;
+      /usr/bin/mc mb myminio/market-data;
+      /usr/bin/mc anonymous set public myminio/market-data;
+      exit 0;
+      "
+
+  # --- 4. SOURCE (Producer) ---
+  producer:
+    build:
+      context: .
+      dockerfile: Dockerfile.producer
+    container_name: alpha_producer
+    depends_on:
+      - redpanda
+    environment:
+      # Talk to Redpanda via the internal Docker port (29092)
+      - KAFKA_BROKER=redpanda:29092
+      - PYTHONUNBUFFERED=1
+    restart: always
+
+  # --- 5. ENGINE (Spark) ---
+  spark_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.spark
+    container_name: alpha_spark
+    depends_on:
+      - redpanda
+      - minio
+    environment:
+      # Inject Docker-specific addresses
+      - KAFKA_BROKER=redpanda:29092
+      - MINIO_ENDPOINT=http://minio:9000
+      - PYTHONUNBUFFERED=1
+    restart: always
+
+  # --- 6. FRONTEND (Dashboard) ---
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    container_name: alpha_dashboard
+    depends_on:
+      - minio
+    ports:
+      - "8501:8501"
+    environment:
+      # Tell the dashboard to find MinIO inside the network
+      - S3_ENDPOINT=http://minio:9000
+    restart: always
+
+volumes:
+  redpanda_data:
